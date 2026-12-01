@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>标签成衣 · LABEL ATELIER</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="bg-deco" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark"></span>
+    <h1>标签成衣<em>LABEL ATELIER</em></h1>
+  </div>
+  <div class="step-indicator">
+    <span class="step" data-step="1">选衣</span>
+    <span class="sep">/</span>
+    <span class="step" data-step="2">选标签</span>
+    <span class="sep">/</span>
+    <span class="step" data-step="3">剪裁</span>
+    <span class="sep">/</span>
+    <span class="step" data-step="4">排版</span>
+  </div>
+</header>
+
+<!-- STEP 1: 选衣 -->
+<section id="screen-pick" class="screen active">
+  <div class="pick-wrap">
+    <div class="pick-col">
+      <h2 class="pick-title"><span class="num">A</span> 上衣 / 连衣裙</h2>
+      <div id="grid-top" class="grid"></div>
+    </div>
+    <div class="pick-col">
+      <h2 class="pick-title"><span class="num">B</span> 裤子 / 裙子</h2>
+      <div id="grid-pants" class="grid"></div>
+    </div>
+  </div>
+  <div class="pick-actions">
+    <button id="btn-to-tags" class="btn btn-primary" disabled>下一步 · 选标签 →</button>
+  </div>
+</section>
+
+<!-- STEP 2: 选标签 -->
+<section id="screen-tags" class="screen">
+  <div class="tag-pick-head">
+    <h2 class="pick-title" style="margin-bottom:6px">从 100 个标签里挑 <span class="hl">20</span> 个</h2>
+    <p class="tag-pick-desc">点击标签选中 / 取消，已选 <span id="tag-count" class="hl">0</span> / 20。挑满 20 个后进剪裁。</p>
+    <div class="tag-pick-actions">
+      <button id="btn-random-20" class="btn btn-ghost">🎲 随机选 20 个</button>
+      <button id="btn-clear-tags" class="btn btn-ghost">清空已选</button>
+    </div>
+  </div>
+  <div class="tag-pick-wrap">
+    <div class="tag-cat">
+      <h3 class="tag-cat-title" style="--cat:#c84630">外貌 <small id="count-app">33</small></h3>
+      <div id="pool-app" class="tag-pick-list"></div>
+    </div>
+    <div class="tag-cat">
+      <h3 class="tag-cat-title" style="--cat:#1e3a8a">性格 <small id="count-per">33</small></h3>
+      <div id="pool-per" class="tag-pick-list"></div>
+    </div>
+    <div class="tag-cat">
+      <h3 class="tag-cat-title" style="--cat:#4a8f8a">爱好 <small id="count-hob">34</small></h3>
+      <div id="pool-hob" class="tag-pick-list"></div>
+    </div>
+  </div>
+  <div class="pick-actions">
+    <button id="btn-to-cut" class="btn btn-primary" disabled>下一步 · 自由剪裁 →</button>
+  </div>
+</section>
+
+<!-- STEP 3: 自由剪裁 -->
+<section id="screen-cut" class="screen">
+  <div class="cut-layout">
+    <div class="canvas-frame">
+      <canvas id="stage"></canvas>
+      <div class="frame-label frame-label-tl">CUT THE SURFACE</div>
+      <div class="frame-label frame-label-br" id="cut-counter">0 / 20</div>
+    </div>
+    <aside class="side-panel">
+      <div class="chip-badge">03 / CUTTING</div>
+      <h2 class="panel-headline">一条线，<br>让衣面分成两面。</h2>
+      <ol class="rules">
+        <li><span class="rule-num">1</span>点击选择要切割的区域，当前区域以红框标出。</li>
+        <li><span class="rule-num">2</span>从该区域的一处边缘起笔，自由画到另一处边缘。</li>
+        <li><span class="rule-num">3</span>每条有效线增加一个区域。无效线不会消耗次数。</li>
+      </ol>
+      <div class="cut-progress">
+        <div class="grid-20" id="cut-grid"></div>
+        <p class="cut-remain">还需 <span id="cut-remain-num" class="hl">19</span> 次有效切割</p>
+      </div>
+      <button id="btn-brush" class="btn btn-block btn-brush">✎ 画笔模式（点击画线）</button>
+      <button id="btn-undo-cut" class="btn btn-block btn-ghost">撤销上一刀</button>
+      <button id="btn-to-layout" class="btn btn-block btn-primary" disabled>锁定版型，开始排版 →</button>
+      <p class="side-hint">进入排版后，区域分割线将锁定；定型前仍可调整标签。</p>
+    </aside>
+  </div>
+</section>
+
+<!-- STEP 4: 文字排版 -->
+<section id="screen-layout" class="screen">
+  <div class="layout-head">
+    <div>
+      <div class="crumb">LABEL ATELIER / 文字成衣</div>
+      <h2 class="layout-title">文字排版</h2>
+    </div>
+    <div class="big-count"><span id="layout-count">20</span><small>/20 区域</small></div>
+  </div>
+  <div class="layout-grid">
+    <div class="canvas-frame">
+      <canvas id="stage-layout"></canvas>
+      <div class="frame-label frame-label-tl">FORM / TEXT / BODY</div>
+    </div>
+    <aside class="side-panel">
+      <div class="panel-mini-head">标签盘 · <span id="layout-tag-count">20/20</span></div>
+      <h3 class="panel-subhead">把词，放进衣服。</h3>
+      <p class="panel-desc">点一个标签，再点一个区域，就把词放进去。已放的词会高亮。</p>
+
+      <button id="btn-hide-body" class="toggle-row">
+        <span>隐去衣形，只留文字</span>
+        <span class="toggle-state" id="hide-body-state">已关闭</span>
+      </button>
+
+      <div id="layout-tag-lists"></div>
+
+      <div class="region-editor" id="region-editor" style="display:none">
+        <div class="region-editor-head">
+          <span id="region-editor-name">区域 00</span>
+          <span class="hl" id="region-editor-current">未放标签</span>
+        </div>
+        <div class="row-3">
+          <button class="fmt-btn active" data-fmt="auto">↗ 随形</button>
+          <button class="fmt-btn" data-fmt="v">↕ 竖排</button>
+          <button class="fmt-btn" data-fmt="arc">∿ 弧形</button>
+        </div>
+        <div class="color-row">
+          <span class="color-label">字色</span>
+          <button class="color-swatch-btn selected" data-color="#1a1a1a" style="background:#1a1a1a"></button>
+          <button class="color-swatch-btn" data-color="#c84630" style="background:#c84630"></button>
+          <button class="color-swatch-btn" data-color="#1e3a8a" style="background:#1e3a8a"></button>
+          <button class="color-swatch-btn" data-color="#4a8f8a" style="background:#4a8f8a"></button>
+          <button class="color-swatch-btn" data-color="#d4a24c" style="background:#d4a24c"></button>
+          <button class="color-swatch-btn" data-color="#c4b5d6" style="background:#c4b5d6"></button>
+        </div>
+        <button id="btn-region-clear" class="btn btn-block btn-ghost">从区域撤下标签</button>
+      </div>
+
+      <button id="btn-export-layout" class="btn btn-block btn-primary">导出 PNG →</button>
+    </aside>
+  </div>
+</section>
+
+<footer class="foot">
+  <span>LABEL ATELIER · 2026</span>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

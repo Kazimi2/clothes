@@ -217,6 +217,7 @@ function renderCut(){
   og.putImageData(img,0,0);
   ctx.drawImage(off,0,0);
 
+  // 画区域分割线
   ctx.strokeStyle='#1a1a1a';
   ctx.lineWidth=1.5;
   ctx.beginPath();
@@ -231,6 +232,24 @@ function renderCut(){
     }
   }
   ctx.stroke();
+
+  // 红框高亮选中区域（bounding box 矩形）
+  if(state.selectedRegion>=0){
+    let minX=STAGE_W, minY=STAGE_H, maxX=0, maxY=0;
+    for(let y=0;y<STAGE_H;y++){
+      for(let x=0;x<STAGE_W;x++){
+        if(state.labels[y*STAGE_W+x]===state.selectedRegion){
+          if(x<minX)minX=x; if(x>maxX)maxX=x;
+          if(y<minY)minY=y; if(y>maxY)maxY=y;
+        }
+      }
+    }
+    ctx.strokeStyle='#c84630';
+    ctx.lineWidth=3;
+    ctx.setLineDash([8,4]);
+    ctx.strokeRect(minX-4, minY-4, (maxX-minX)+8, (maxY-minY)+8);
+    ctx.setLineDash([]);
+  }
 
   ctx.font='bold 14px "PingFang SC", sans-serif';
   ctx.textAlign='center'; ctx.textBaseline='middle';
@@ -285,12 +304,15 @@ canvas.addEventListener('pointerup',(e)=>{
   if(!state.drawing) return;
   state.drawing=false;
   try{ canvas.releasePointerCapture(e.pointerId); }catch(_){}
-  const ok = trySplit(state.selectedRegion, state.currentPath);
+  const result = trySplit(state.selectedRegion, state.currentPath);
   state.currentPath=[];
-  if(ok){
-    state.cutHistory.push(ok);
+  if(result && result.ok){
+    state.cutHistory.push(result);
     computeRegionMeta();
     updateCutGrid();
+    showToast('切割成功！');
+  } else {
+    showToast(result ? result.reason : '切割失败，请重试');
   }
   renderCut();
 });
@@ -301,47 +323,44 @@ canvas.addEventListener('pointercancel',()=>{
 });
 
 function trySplit(regionId, path){
-  if(path.length<3) return null;
+  if(path.length<3) return { ok:false, reason:'线太短，多画一点' };
   const W=STAGE_W, H=STAGE_H;
 
-  // 只要求 path 整体在 region 内（不要求每个采样点都精确在 region 像素上）
-  // 统计 path 中落在 region 内的比例
+  // 1. 统计 path 命中 region 的比例
   let hitCount=0;
   for(const p of path){
     const x=Math.round(p.x), y=Math.round(p.y);
     if(x>=0&&x<W&&y>=0&&y<H && state.labels[y*W+x] === regionId) hitCount++;
   }
-  if(hitCount < path.length*0.6) return null;  // 至少60%的点在region内
+  if(hitCount < path.length*0.5) return { ok:false, reason:'线没有落在衣服上，重新画' };
 
-  // 构建 barrier（path 的膨胀，3x3）
+  // 2. 构建 barrier —— path 的膨胀（全画布，不限 region）
   const barrier=new Uint8Array(W*H);
   for(const p of path){
     const x=Math.round(p.x), y=Math.round(p.y);
-    for(let dy=-2;dy<=2;dy++) for(let dx=-2;dx<=2;dx++){
+    for(let dy=-3;dy<=3;dy++) for(let dx=-3;dx<=3;dx++){
       const nx=x+dx, ny=y+dy;
-      if(nx>=0&&nx<W&&ny>=0&&ny<H && state.labels[ny*W+nx]===regionId) barrier[ny*W+nx]=1;
+      if(nx>=0&&nx<W&&ny>=0&&ny<H) barrier[ny*W+nx]=1;
     }
   }
 
-  // 从 path 起点附近找 seed（往 region 内部方向偏移）
-  function seedNear(x,y){
-    for(let r=1;r<=8;r++){
-      for(let dy=-r;dy<=r;dy++) for(let dx=-r;dx<=r;dx++){
-        const nx=x+dx, ny=y+dy;
-        if(nx>=0&&nx<W&&ny>=0&&ny<H && state.labels[ny*W+nx]===regionId && !barrier[ny*W+nx]) return [nx,ny];
+  // 3. flood fill 从 region 内任意一点出发
+  //    找一个 region 内、不在 barrier 上的点作为 seed
+  let seedX=-1, seedY=-1;
+  outer:
+  for(let y=0;y<H;y++){
+    for(let x=0;x<W;x++){
+      if(state.labels[y*W+x]===regionId && !barrier[y*W+x]){
+        seedX=x; seedY=y; break outer;
       }
     }
-    return null;
   }
-  const s=path[0], e=path[path.length-1];
-  const seedA=seedNear(Math.round(s.x),Math.round(s.y));
-  const seedB=seedNear(Math.round(e.x),Math.round(e.y));
-  if(!seedA||!seedB) return null;
+  if(seedX<0) return { ok:false, reason:'线覆盖了整个区域，无法切割' };
 
-  // flood fill 从 seedA 出发
+  // 4. flood fill
   const visited=new Uint8Array(W*H);
-  const q=[seedA];
-  visited[seedA[1]*W+seedA[0]]=1;
+  const q=[[seedX,seedY]];
+  visited[seedY*W+seedX]=1;
   while(q.length){
     const [x,y]=q.shift();
     for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
@@ -352,21 +371,24 @@ function trySplit(regionId, path){
     }
   }
 
-  // 如果 seedB 也被访问到了，说明 barrier 没切断（线太弯/没到边缘）
-  if(visited[seedB[1]*W+seedB[0]]) return null;
+  // 5. 统计被访问到的像素数
+  let countA=0, total=0;
+  for(let i=0;i<W*H;i++){
+    if(visited[i]) countA++;
+    if(state.labels[i]===regionId) total++;
+  }
 
-  let countA=0;
-  for(let i=0;i<W*H;i++) if(visited[i]) countA++;
-  let total=0;
-  for(let i=0;i<W*H;i++) if(state.labels[i]===regionId) total++;
-  if(countA<100 || total-countA<100) return null;  // 降低阈值到100
+  // 6. 检查是否真的分成了两块
+  if(countA<100) return { ok:false, reason:'线没有到达边缘，请从一边画到另一边' };
+  if(total-countA<100) return { ok:false, reason:'线没有到达边缘，请从一边画到另一边' };
 
+  // 7. 有效切割！
   const newId=state.nextRegionId++;
   const backup = state.labels.slice();
   for(let i=0;i<W*H;i++){
     if(state.labels[i]===regionId && !visited[i]) state.labels[i]=newId;
   }
-  return { backup, newId, regionId };
+  return { ok:true, backup, newId, regionId };
 }
 
 function undoCut(){
@@ -588,6 +610,22 @@ $('#btn-export-layout').onclick=()=>{
   link.href=layoutCanvas.toDataURL('image/png');
   link.click();
 };
+
+// ============ Toast 提示 ============
+let toastTimer=null;
+function showToast(msg){
+  let el=document.getElementById('toast');
+  if(!el){
+    el=document.createElement('div');
+    el.id='toast';
+    el.style.cssText='position:fixed;bottom:40px;left:50%;transform:translateX(-50%);background:#1a1a1a;color:#f0e6d6;padding:12px 28px;font-size:14px;letter-spacing:2px;z-index:999;border:2px solid #f0e6d6;box-shadow:4px 4px 0 #c84630;opacity:0;transition:opacity .2s;font-family:"STKaiti","KaiTi",serif;pointer-events:none;';
+    document.body.appendChild(el);
+  }
+  el.textContent=msg;
+  el.style.opacity='1';
+  clearTimeout(toastTimer);
+  toastTimer=setTimeout(()=>{ el.style.opacity='0'; }, 2000);
+}
 
 // ============ 启动 ============
 renderPickGrids();

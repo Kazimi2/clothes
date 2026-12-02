@@ -46,15 +46,13 @@ const state = {
   pool: { app:[], per:[], hob:[] },
   picked: [],
   imgCache: {},
-  // 剪裁
-  labels: null,
+  // 剪裁（多边形版本）
+  regions: [],           // [{ id, points: [{x,y}] }]
   nextRegionId: 1,
-  selectedRegion: -1,
+  selectedRegionId: null,
   brushMode: false,
-  drawing: false,
   currentPath: [],
   cutHistory: [],
-  regionMeta: {},
   // 排版
   regionAssigned: {},
   hideBody: false,
@@ -133,299 +131,493 @@ function randomPick20(){
   updateCount();
 }
 
-// ============ 共享画布 ============
-const STAGE_W=600, STAGE_H=800;
-const canvas=$('#stage'), ctx=canvas.getContext('2d');
-canvas.width=STAGE_W; canvas.height=STAGE_H;
+// ============ 多边形几何切割算法（移植自参考代码） ============
+// ---------- 几何工具 ----------
+const EPS = 1e-9;
+function samePt(a,b){ return Math.hypot(a.x-b.x, a.y-b.y) <= EPS; }
+function dist(a,b){ return Math.hypot(b.x-a.x, b.y-a.y); }
+function sub(a,b){ return {x:a.x-b.x, y:a.y-b.y}; }
+function cross(a,b){ return a.x*b.y - a.y*b.x; }
 
+function removeDups(pts){
+  const r=[];
+  for(const p of pts){ if(!r.length || !samePt(r[r.length-1], p)) r.push({...p}); }
+  return r;
+}
+function normPoly(pts){
+  const r=removeDups(pts);
+  if(r.length>1 && samePt(r[0], r[r.length-1])) r.pop();
+  return r;
+}
+
+function pointOnSeg(pt, a, b){
+  const ab=sub(b,a), ap=sub(pt,a);
+  const scale=Math.max(1, Math.hypot(ab.x,ab.y)*Math.hypot(ap.x,ap.y));
+  if(Math.abs(cross(ab,ap)) > EPS*scale) return false;
+  return pt.x>=Math.min(a.x,b.x)-EPS && pt.x<=Math.max(a.x,b.x)+EPS &&
+         pt.y>=Math.min(a.y,b.y)-EPS && pt.y<=Math.max(a.y,b.y)+EPS;
+}
+
+function nearestOnSeg(pt, a, b){
+  const dx=b.x-a.x, dy=b.y-a.y;
+  const ls=dx*dx+dy*dy;
+  if(ls===0) return {point:{...a}, t:0, distance:dist(pt,a)};
+  const t=Math.max(0, Math.min(1, ((pt.x-a.x)*dx+(pt.y-a.y)*dy)/ls));
+  return { point:{x:a.x+t*dx, y:a.y+t*dy}, t, distance:dist(pt, {x:a.x+t*dx, y:a.y+t*dy}) };
+}
+
+function segContact(a,b,c,d){
+  const r=sub(b,a), s=sub(d,c), q=sub(c,a);
+  const rr=r.x*r.x+r.y*r.y, ss=s.x*s.x+s.y*s.y;
+  if(rr===0 && ss===0) return samePt(a,c) ? {kind:'point', point:{...a}} : {kind:'none'};
+  if(rr===0) return pointOnSeg(a,c,d) ? {kind:'point', point:{...a}} : {kind:'none'};
+  if(ss===0) return pointOnSeg(c,a,b) ? {kind:'point', point:{...c}} : {kind:'none'};
+  const den=cross(r,s);
+  if(Math.abs(den) > EPS*Math.sqrt(rr*ss)){
+    const t=cross(q,s)/den, u=cross(q,r)/den;
+    if(t<-EPS||t>1+EPS||u<-EPS||u>1+EPS) return {kind:'none'};
+    const ct=Math.max(0,Math.min(1,t));
+    return {kind:'point', point:{x:a.x+ct*r.x, y:a.y+ct*r.y}};
+  }
+  const ql=q.x*q.x+q.y*q.y;
+  if(Math.abs(cross(q,r)) > EPS*Math.sqrt(rr*Math.max(1,ql))) return {kind:'none'};
+  const t0=(q.x*r.x+q.y*r.y)/rr, t1=t0+(s.x*r.x+s.y*r.y)/rr;
+  const lo=Math.max(0,Math.min(t0,t1)), hi=Math.min(1,Math.max(t0,t1));
+  if(hi<lo-EPS) return {kind:'none'};
+  if(hi-lo<=EPS) return {kind:'point', point:{x:a.x+((lo+hi)/2)*r.x, y:a.y+((lo+hi)/2)*r.y}};
+  return {kind:'overlap'};
+}
+
+function polyArea(pts){
+  let s=0;
+  for(let i=0;i<pts.length;i++){
+    const j=(i+1)%pts.length;
+    s+=pts[i].x*pts[j].y - pts[j].x*pts[i].y;
+  }
+  return s/2;
+}
+
+function pointInPoly(pt, poly){
+  if(poly.length<3) return false;
+  let inside=false;
+  for(let i=0;i<poly.length;i++){
+    const a=poly[i], b=poly[(i+1)%poly.length];
+    if(pointOnSeg(pt,a,b)) return true;
+    if((a.y>pt.y)!==(b.y>pt.y) && pt.x < a.x+((pt.y-a.y)*(b.x-a.x))/(b.y-a.y)) inside=!inside;
+  }
+  return inside;
+}
+
+function simplifyPath(pts, tol=1.5){
+  const path=removeDups(pts);
+  if(path.length<=2) return path;
+  const keep=new Array(path.length).fill(false);
+  keep[0]=true; keep[path.length-1]=true;
+  const stack=[[0,path.length-1]];
+  while(stack.length){
+    const [first,last]=stack.pop();
+    if(!first) continue;
+    let farIdx=-1, farDist=tol;
+    for(let i=first+1;i<last;i++){
+      const d=nearestOnSeg(path[i], path[first], path[last]).distance;
+      if(d>farDist){ farDist=d; farIdx=i; }
+    }
+    if(farIdx>=0){ keep[farIdx]=true; stack.push([first,farIdx],[farIdx,last]); }
+  }
+  return path.filter((_,i)=>keep[i]);
+}
+
+function nearestOnBoundary(pt, poly){
+  const verts=normPoly(poly);
+  let bestEdge=0, best=nearestOnSeg(pt, verts[0], verts[0]);
+  for(let i=0;i<verts.length;i++){
+    const c=nearestOnSeg(pt, verts[i], verts[(i+1)%verts.length]);
+    if(c.distance<best.distance){ best=c; bestEdge=i; }
+  }
+  const edgeEnd=verts[(bestEdge+1)%verts.length];
+  if(samePt(best.point, edgeEnd)){ bestEdge=(bestEdge+1)%verts.length; best.point={...edgeEnd}; }
+  return { point:best.point, edgeIndex:bestEdge, distance:best.distance };
+}
+
+function isSimplePoly(pts){
+  const poly=normPoly(pts);
+  if(poly.length<3 || polyArea(poly)===0) return false;
+  for(let i=0;i<poly.length;i++){
+    const a=poly[i], b=poly[(i+1)%poly.length];
+    for(let j=i+1;j<poly.length;j++){
+      const c=poly[j], d=poly[(j+1)%poly.length];
+      const contact=segContact(a,b,c,d);
+      if(contact.kind==='none') continue;
+      const adj = j===i+1 || (i===0 && j===poly.length-1);
+      if(!adj || contact.kind==='overlap') return false;
+      const shared = j===i+1 ? b : a;
+      if(!samePt(contact.point, shared)) return false;
+    }
+  }
+  return true;
+}
+
+function hasSelfIntersection(path){
+  for(let i=0;i<path.length-1;i++){
+    for(let j=i+1;j<path.length-1;j++){
+      const c=segContact(path[i],path[i+1],path[j],path[j+1]);
+      if(c.kind==='none') continue;
+      if(j!==i+1 || c.kind==='overlap') return true;
+      if(!samePt(c.point, path[j])) return true;
+    }
+  }
+  return false;
+}
+
+function boundaryChain(entries, from, to){
+  const r=[];
+  let idx=from;
+  for(let c=0;c<=entries.length;c++){
+    r.push({...entries[idx].point});
+    if(idx===to) return r;
+    idx=(idx+1)%entries.length;
+  }
+  throw new Error('无法沿边界构造切割区域');
+}
+
+// ---------- 核心切割函数 ----------
+function splitRegion(region, rawPath, childIdA, childIdB){
+  const polygon = normPoly(region.points);
+  if(!isSimplePoly(polygon)) throw new Error('待切割区域无效');
+  if(rawPath.length<2) throw new Error('切割路径过短');
+
+  const simplified = simplifyPath(rawPath);
+  if(simplified.length<2) throw new Error('切割路径过短，请从边缘画到边缘');
+
+  const start = nearestOnBoundary(simplified[0], polygon);
+  const end = nearestOnBoundary(simplified[simplified.length-1], polygon);
+  const bx = { minX: Math.min(...polygon.map(p=>p.x)), maxX: Math.max(...polygon.map(p=>p.x)) };
+  const by = { minY: Math.min(...polygon.map(p=>p.y)), maxY: Math.max(...polygon.map(p=>p.y)) };
+  const diag = Math.hypot(bx.maxX-bx.minX, by.maxY-by.minY);
+  const snapTol = diag * 0.05;
+  if(start.distance > snapTol || end.distance > snapTol) throw new Error('切割必须从边缘开始并结束');
+
+  const snapped = simplified.map(p=>({...p}));
+  snapped[0] = {...start.point};
+  snapped[snapped.length-1] = {...end.point};
+  const path = simplifyPath(removeDups(snapped), 0);
+  if(path.length<2) throw new Error('切割路径过短');
+
+  let pathLen=0;
+  for(let i=0;i<path.length-1;i++) pathLen += dist(path[i], path[i+1]);
+  if(pathLen < diag*1e-4 || samePt(path[0], path[path.length-1])) throw new Error('切割路径过短或端点重合');
+  if(start.edgeIndex === end.edgeIndex) throw new Error('切割线两端不能在同一条边上');
+  if(hasSelfIntersection(path)) throw new Error('切割线不能自交');
+
+  // 验证路径中点在多边形内
+  for(let i=0;i<path.length-1;i++){
+    const mx=(path[i].x+path[i+1].x)/2, my=(path[i].y+path[i+1].y)/2;
+    if(!pointInPoly({x:mx,y:my}, polygon)) throw new Error('切割线越界，请保持在区域内');
+  }
+
+  // 构造两个新多边形
+  const attachments = [
+    { ...start, cut:0 },
+    { ...end, cut:1 },
+  ];
+  const entries = [];
+  for(let ei=0;ei<polygon.length;ei++){
+    entries.push({ point:{...polygon[ei]} });
+    for(const att of attachments.filter(a=>a.edgeIndex===ei)){
+      entries.push({ point:{...att.point}, cut:att.cut });
+    }
+  }
+  const si = entries.findIndex(e=>e.cut===0);
+  const ei2 = entries.findIndex(e=>e.cut===1);
+  if(si<0||ei2<0) throw new Error('无法定位切割端点');
+
+  const interior = path.slice(1,-1);
+  const ptsA = normPoly([...boundaryChain(entries, si, ei2), ...interior.slice().reverse()]);
+  const ptsB = normPoly([...boundaryChain(entries, ei2, si), ...interior]);
+  if(!isSimplePoly(ptsA) || !isSimplePoly(ptsB)) throw new Error('切割未能生成两个有效区域');
+
+  const origArea = Math.abs(polyArea(polygon));
+  const areaA = Math.abs(polyArea(ptsA));
+  const areaB = Math.abs(polyArea(ptsB));
+  if(Math.min(areaA, areaB) < origArea*0.001) throw new Error('切割会产生过小碎片');
+
+  return {
+    regions: [
+      { id: childIdA, points: ptsA },
+      { id: childIdB, points: ptsB },
+    ]
+  };
+}
+
+// ============ SVG 渲染 ============
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const svg = document.querySelector('#stage');
+
+// ---------- 从 PNG 提取轮廓 ----------
+function extractOutline(img, offsetX, offsetY, scale){
+  // 在离屏 canvas 上画 PNG，读像素找轮廓
+  const c=document.createElement('canvas');
+  c.width=img.width; c.height=img.height;
+  const g=c.getContext('2d');
+  g.drawImage(img,0,0);
+  const data=g.getImageData(0,0,img.width,img.height).data;
+  const W=img.width, H=img.height;
+
+  // 找 alpha>128 的像素
+  const mask=[];
+  for(let y=0;y<H;y++){
+    mask[y]=[];
+    for(let x=0;x<W;x++) mask[y][x] = data[(y*W+x)*4+3] > 128;
+  }
+
+  // 找起点（最上面的像素）
+  let startX=-1, startY=-1;
+  outer: for(let y=0;y<H;y++){ for(let x=0;x<W;x++){ if(mask[y][x]){ startX=x; startY=y; break outer; } } }
+  if(startX<0) return [];
+
+  // Moore 邻域追踪
+  const outline=[];
+  let cx=startX, cy=startY;
+  let dir=0; // 0=右,1=下,2=左,3=上
+  const DIRS=[[1,0],[0,1],[-1,0],[0,-1]];
+  let steps=0;
+  const maxSteps = W*H;
+
+  do {
+    outline.push({x: cx*scale+offsetX, y: cy*scale+offsetY});
+    let found=false;
+    for(let i=0;i<4;i++){
+      const d=(dir+i)%4;
+      const nx=cx+DIRS[d][0], ny=cy+DIRS[d][1];
+      if(nx>=0&&nx<W&&ny>=0&&ny<H && mask[ny][nx]){
+        cx=nx; cy=ny; dir=(d+3)%4; // 回退一格
+        found=true; break;
+      }
+    }
+    if(!found) break;
+    steps++;
+  } while((cx!==startX||cy!==startY) && steps<maxSteps);
+
+  // 简化轮廓
+  return simplifyPath(outline, 3);
+}
+
+// ---------- 构建初始区域 ----------
+function buildRegions(){
+  const L=layout();
+  let allPoints=[];
+
+  if(L.top && state.imgCache[state.top.id]){
+    const img=state.imgCache[state.top.id];
+    const scale=L.top.w/img.width;
+    const pts=extractOutline(img, L.top.x, L.top.y, scale);
+    allPoints = allPoints.concat(pts);
+  }
+  if(L.pants && state.imgCache[state.pants.id]){
+    const img=state.imgCache[state.pants.id];
+    const scale=L.pants.w/img.width;
+    const pts=extractOutline(img, L.pants.x, L.pants.y, scale);
+    allPoints = allPoints.concat(pts);
+  }
+
+  if(allPoints.length<3){
+    // fallback：用矩形
+    allPoints=[{x:200,y:100},{x:400,y:100},{x:400,y:700},{x:200,y:700}];
+  }
+
+  state.regions = [{ id:'region-0', points: allPoints }];
+  state.nextRegionId = 1;
+  state.selectedRegionId = 'region-0';
+  state.cutHistory = [];
+  state.regionAssigned = {};
+}
+
+// ---------- 布局计算 ----------
 function layout(){
   const out={};
   const padX=40, padTop=30, padBottom=40;
   const topImg = state.top && state.imgCache[state.top.id];
   if(topImg){
-    const targetW=Math.min(420, STAGE_W-padX*2);
+    const targetW=Math.min(420, 600-padX*2);
     const scale=targetW/topImg.width;
-    out.top={ x:(STAGE_W-targetW)/2, y:padTop, w:targetW, h:topImg.height*scale };
+    out.top={ x:(600-targetW)/2, y:padTop, w:targetW, h:topImg.height*scale };
   }
   const pantsImg = state.pants && state.imgCache[state.pants.id];
   if(pantsImg){
-    const targetW=Math.min(260, STAGE_W-padX*2);
+    const targetW=Math.min(260, 600-padX*2);
     const scale=targetW/pantsImg.width;
     const ph=pantsImg.height*scale;
-    out.pants={ x:(STAGE_W-targetW)/2, y:STAGE_H-padBottom-ph, w:targetW, h:ph };
+    out.pants={ x:(600-targetW)/2, y:800-padBottom-ph, w:targetW, h:ph };
   }
   return out;
 }
 
-function buildRegions(){
-  const c=document.createElement('canvas');
-  c.width=STAGE_W; c.height=STAGE_H;
-  const g=c.getContext('2d');
-  const L=layout();
-  g.fillStyle='#fff';
-  if(L.top){ const im=state.imgCache[state.top.id]; g.drawImage(im,L.top.x,L.top.y,L.top.w,L.top.h); }
-  if(L.pants){ const im=state.imgCache[state.pants.id]; g.drawImage(im,L.pants.x,L.pants.y,L.pants.w,L.pants.h); }
-  const data=g.getImageData(0,0,STAGE_W,STAGE_H).data;
-  state.labels = new Int32Array(STAGE_W*STAGE_H);
-  for(let i=0;i<STAGE_W*STAGE_H;i++){
-    state.labels[i] = data[i*4+3] > 128 ? 0 : -1;
-  }
-  state.nextRegionId = 1;
-  state.selectedRegion = 0;
-  state.cutHistory = [];
-  state.regionAssigned = {};
-  computeRegionMeta();
-}
-
-function computeRegionMeta(){
-  state.regionMeta = {};
-  const counts = {};
-  for(let y=0;y<STAGE_H;y++){
-    for(let x=0;x<STAGE_W;x++){
-      const id = state.labels[y*STAGE_W+x];
-      if(id<0) continue;
-      if(!counts[id]) counts[id]={sx:0,sy:0,n:0};
-      counts[id].sx+=x; counts[id].sy+=y; counts[id].n++;
-    }
-  }
-  for(const id in counts){
-    const c=counts[id];
-    state.regionMeta[id] = { cx:c.sx/c.n, cy:c.sy/c.n, n:c.n };
-  }
-}
-
-// ============ STEP 3 剪裁渲染 ============
+// ---------- SVG 渲染 ----------
 function renderCut(){
-  ctx.clearRect(0,0,STAGE_W,STAGE_H);
-  ctx.fillStyle='#f0e6d6';
-  ctx.fillRect(0,0,STAGE_W,STAGE_H);
+  svg.innerHTML='';
 
-  const ids = Object.keys(state.regionMeta).map(Number).sort((a,b)=>a-b);
-  const off=document.createElement('canvas');
-  off.width=STAGE_W; off.height=STAGE_H;
-  const og=off.getContext('2d');
-  const img=og.createImageData(STAGE_W,STAGE_H);
-  for(let i=0;i<STAGE_W*STAGE_H;i++){
-    const id=state.labels[i];
-    if(id<0) continue;
-    const isSel = id===state.selectedRegion;
-    img.data[i*4]   = isSel ? 232 : 230;
-    img.data[i*4+1] = isSel ? 164 : 220;
-    img.data[i*4+2] = isSel ? 164 : 200;
-    img.data[i*4+3] = 255;
-  }
-  og.putImageData(img,0,0);
-  ctx.drawImage(off,0,0);
+  // 背景
+  const bg=document.createElementNS(SVG_NS,'rect');
+  bg.setAttribute('width','600'); bg.setAttribute('height','800');
+  bg.setAttribute('fill','#f0e6d6');
+  svg.appendChild(bg);
 
-  // 画区域分割线
-  ctx.strokeStyle='#1a1a1a';
-  ctx.lineWidth=1.5;
-  ctx.beginPath();
-  for(let y=0;y<STAGE_H;y++){
-    for(let x=0;x<STAGE_W;x++){
-      const id=state.labels[y*STAGE_W+x];
-      if(id<0) continue;
-      const r = x+1<STAGE_W ? state.labels[y*STAGE_W+x+1] : -99;
-      const d = y+1<STAGE_H ? state.labels[(y+1)*STAGE_W+x] : -99;
-      if(r!==id){ ctx.moveTo(x+1,y); ctx.lineTo(x+1,y+1); }
-      if(d!==id){ ctx.moveTo(x,y+1); ctx.lineTo(x+1,y+1); }
+  // 画每个区域
+  state.regions.forEach(region=>{
+    const poly=document.createElementNS(SVG_NS,'polygon');
+    poly.setAttribute('points', region.points.map(p=>`${p.x},${p.y}`).join(' '));
+    const isSel = region.id===state.selectedRegionId;
+    poly.setAttribute('fill', isSel ? '#e8a4a4' : '#e6d9c3');
+    poly.setAttribute('stroke', '#1a1a1a');
+    poly.setAttribute('stroke-width', '1.5');
+    poly.setAttribute('data-region-id', region.id);
+    poly.style.cursor = state.brushMode ? 'crosshair' : 'pointer';
+
+    // 区域编号
+    if(region.points.length>0){
+      const cx=region.points.reduce((s,p)=>s+p.x,0)/region.points.length;
+      const cy=region.points.reduce((s,p)=>s+p.y,0)/region.points.length;
+      const text=document.createElementNS(SVG_NS,'text');
+      text.setAttribute('x',cx); text.setAttribute('y',cy);
+      text.setAttribute('text-anchor','middle');
+      text.setAttribute('fill','rgba(26,26,26,.6)');
+      text.setAttribute('font-size','14');
+      text.setAttribute('font-weight','bold');
+      text.textContent = region.id.replace('region-','');
+      poly.appendChild(text);
     }
-  }
-  ctx.stroke();
 
-  // 红框高亮选中区域（bounding box 矩形）
-  if(state.selectedRegion>=0){
-    let minX=STAGE_W, minY=STAGE_H, maxX=0, maxY=0;
-    for(let y=0;y<STAGE_H;y++){
-      for(let x=0;x<STAGE_W;x++){
-        if(state.labels[y*STAGE_W+x]===state.selectedRegion){
-          if(x<minX)minX=x; if(x>maxX)maxX=x;
-          if(y<minY)minY=y; if(y>maxY)maxY=y;
-        }
-      }
+    // 红框高亮
+    if(isSel){
+      const pts=region.points;
+      const minX=Math.min(...pts.map(p=>p.x)), maxX=Math.max(...pts.map(p=>p.x));
+      const minY=Math.min(...pts.map(p=>p.y)), maxY=Math.max(...pts.map(p=>p.y));
+      const rect=document.createElementNS(SVG_NS,'rect');
+      rect.setAttribute('x',minX-4); rect.setAttribute('y',minY-4);
+      rect.setAttribute('width',maxX-minX+8); rect.setAttribute('height',maxY-minY+8);
+      rect.setAttribute('fill','none');
+      rect.setAttribute('stroke','#c84630');
+      rect.setAttribute('stroke-width','3');
+      rect.setAttribute('stroke-dasharray','8,4');
+      svg.appendChild(rect);
     }
-    ctx.strokeStyle='#c84630';
-    ctx.lineWidth=3;
-    ctx.setLineDash([8,4]);
-    ctx.strokeRect(minX-4, minY-4, (maxX-minX)+8, (maxY-minY)+8);
-    ctx.setLineDash([]);
-  }
 
-  ctx.font='bold 14px "PingFang SC", sans-serif';
-  ctx.textAlign='center'; ctx.textBaseline='middle';
-  ctx.fillStyle='rgba(26,26,26,.6)';
-  ids.forEach(id=>{
-    const m=state.regionMeta[id];
-    if(m.n>300) ctx.fillText(String(id).padStart(2,'0'), m.cx, m.cy);
+    svg.appendChild(poly);
   });
 
+  // 当前 path 预览
   if(state.currentPath.length>1){
-    ctx.strokeStyle='#c84630';
-    ctx.lineWidth=2.5;
-    ctx.beginPath();
-    state.currentPath.forEach((p,i)=> i===0?ctx.moveTo(p.x,p.y):ctx.lineTo(p.x,p.y));
-    ctx.stroke();
+    const pathEl=document.createElementNS(SVG_NS,'polyline');
+    pathEl.setAttribute('points', state.currentPath.map(p=>`${p.x},${p.y}`).join(' '));
+    pathEl.setAttribute('fill','none');
+    pathEl.setAttribute('stroke','#c84630');
+    pathEl.setAttribute('stroke-width','2.5');
+    svg.appendChild(pathEl);
   }
 }
 
-// ============ 剪裁交互 ============
-function getPos(e){
-  const rect=canvas.getBoundingClientRect();
-  const sx=(e.clientX-rect.left)*(STAGE_W/rect.width);
-  const sy=(e.clientY-rect.top)*(STAGE_H/rect.height);
-  return {x:sx,y:sy};
+// ---------- SVG pointer 事件 ----------
+function toSvgPoint(evt){
+  const pt=svg.createSVGPoint();
+  pt.x=evt.clientX; pt.y=evt.clientY;
+  const ctm=svg.getScreenCTM();
+  if(!ctm) return null;
+  return pt.matrixTransform(ctm.inverse());
 }
-canvas.addEventListener('pointerdown',(e)=>{
+
+let drawing=false, pathRef=[];
+
+svg.addEventListener('pointerdown', (e)=>{
   if(!$('#screen-cut').classList.contains('active')) return;
-  const p=getPos(e);
-  const idx=Math.floor(p.y)*STAGE_W+Math.floor(p.x);
-  const id = state.labels && state.labels[idx];
-  if(id===undefined || id<0) return;
+  if(e.button!==0) return;
+  const pt=toSvgPoint(e);
+  if(!pt) return;
+
+  // 找点击的区域
+  let clickedRegion=null;
+  for(const r of state.regions){
+    if(pointInPoly({x:pt.x,y:pt.y}, r.points)){ clickedRegion=r; break; }
+  }
+  if(!clickedRegion) return;
+
+  state.selectedRegionId = clickedRegion.id;
 
   if(!state.brushMode){
-    state.selectedRegion = id;
     renderCut();
     return;
   }
 
-  state.selectedRegion = id;
-  state.drawing = true;
-  state.currentPath = [p];
-  canvas.setPointerCapture(e.pointerId);
+  drawing=true;
+  pathRef=[{x:pt.x,y:pt.y}];
+  svg.setPointerCapture(e.pointerId);
   renderCut();
 });
-canvas.addEventListener('pointermove',(e)=>{
-  if(!state.drawing) return;
-  const p=getPos(e);
-  state.currentPath.push(p);
-  renderCut();
+
+svg.addEventListener('pointermove', (e)=>{
+  if(!drawing) return;
+  const pt=toSvgPoint(e);
+  if(!pt) return;
+  const prev=pathRef[pathRef.length-1];
+  if(!prev || Math.hypot(pt.x-prev.x, pt.y-prev.y)>=2){
+    pathRef.push({x:pt.x, y:pt.y});
+    state.currentPath=pathRef.slice();
+    renderCut();
+  }
 });
-canvas.addEventListener('pointerup',(e)=>{
-  if(!state.drawing) return;
-  state.drawing=false;
-  try{ canvas.releasePointerCapture(e.pointerId); }catch(_){}
-  const result = trySplit(state.selectedRegion, state.currentPath);
+
+svg.addEventListener('pointerup', (e)=>{
+  if(!drawing) return;
+  drawing=false;
+  try{ svg.releasePointerCapture(e.pointerId); }catch(_){}
+
+  if(pathRef.length>=2){
+    // 找到当前选中区域
+    const region=state.regions.find(r=>r.id===state.selectedRegionId);
+    if(region){
+      try{
+        const childA=`region-${state.nextRegionId}`;
+        const childB=`region-${state.nextRegionId+1}`;
+        const result=splitRegion(region, pathRef, childA, childB);
+        // 替换旧区域为两个新区域
+        state.regions = state.regions.filter(r=>r.id!==region.id);
+        state.regions.push(...result.regions);
+        state.cutHistory.push({ oldRegions: [region], newRegions: result.regions });
+        state.nextRegionId+=2;
+        showToast('切割成功！');
+        updateCutGrid();
+      } catch(err){
+        showToast(err.message);
+      }
+    }
+  }
+  pathRef=[];
   state.currentPath=[];
-  if(result && result.ok){
-    state.cutHistory.push(result);
-    computeRegionMeta();
-    updateCutGrid();
-    showToast('切割成功！');
-  } else {
-    showToast(result ? result.reason : '切割失败，请重试');
-  }
   renderCut();
 });
-canvas.addEventListener('pointercancel',()=>{
-  state.drawing=false;
+
+svg.addEventListener('pointercancel', ()=>{
+  drawing=false;
+  pathRef=[];
   state.currentPath=[];
   renderCut();
 });
 
-function trySplit(regionId, path){
-  if(path.length<3) return { ok:false, reason:'线太短，多画一点' };
-  const W=STAGE_W, H=STAGE_H;
-
-  // 1. 统计 path 命中 region 的比例
-  let hitCount=0;
-  for(const p of path){
-    const x=Math.round(p.x), y=Math.round(p.y);
-    if(x>=0&&x<W&&y>=0&&y<H && state.labels[y*W+x] === regionId) hitCount++;
-  }
-  if(hitCount < path.length*0.5) return { ok:false, reason:'线没有落在衣服上，重新画' };
-
-  // 2. 构建 barrier —— path 的膨胀
-  const barrier=new Uint8Array(W*H);
-  for(const p of path){
-    const x=Math.round(p.x), y=Math.round(p.y);
-    for(let dy=-2;dy<=2;dy++) for(let dx=-2;dx<=2;dx++){
-      const nx=x+dx, ny=y+dy;
-      if(nx>=0&&nx<W&&ny>=0&&ny<H && state.labels[ny*W+nx]===regionId) barrier[ny*W+nx]=1;
-    }
-  }
-
-  // 3. 自动延伸 barrier 两端到 region 边缘（关键修复！）
-  //    从 path 起点和终点出发，沿四个方向扫描，把 region 内的路径加入 barrier
-  function extendBarrier(px, py){
-    const sx=Math.round(px), sy=Math.round(py);
-    for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
-      let x=sx, y=sy;
-      let steps=0;
-      while(x>=0&&x<W&&y>=0&&y<H && steps<200){
-        if(state.labels[y*W+x]===regionId){
-          barrier[y*W+x]=1;
-          // 加宽
-          for(let w=-1;w<=1;w++){
-            const wx=x+ (dy===0?w:0), wy=y+ (dx===0?w:0);
-            if(wx>=0&&wx<W&&wy>=0&&wy<H && state.labels[wy*W+wx]===regionId) barrier[wy*W+wx]=1;
-          }
-        } else break;
-        x+=dx; y+=dy; steps++;
-      }
-    }
-  }
-  extendBarrier(path[0].x, path[0].y);
-  extendBarrier(path[path.length-1].x, path[path.length-1].y);
-
-  // 4. flood fill 从 region 内任意一点出发
-  let seedX=-1, seedY=-1;
-  outer:
-  for(let y=0;y<H;y++){
-    for(let x=0;x<W;x++){
-      if(state.labels[y*W+x]===regionId && !barrier[y*W+x]){
-        seedX=x; seedY=y; break outer;
-      }
-    }
-  }
-  if(seedX<0) return { ok:false, reason:'线覆盖了整个区域，无法切割' };
-
-  // 5. flood fill
-  const visited=new Uint8Array(W*H);
-  const q=[[seedX,seedY]];
-  visited[seedY*W+seedX]=1;
-  while(q.length){
-    const [x,y]=q.shift();
-    for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
-      const nx=x+dx, ny=y+dy;
-      if(nx>=0&&nx<W&&ny>=0&&ny<H && !visited[ny*W+nx] && state.labels[ny*W+nx]===regionId && !barrier[ny*W+nx]){
-        visited[ny*W+nx]=1; q.push([nx,ny]);
-      }
-    }
-  }
-
-  // 6. 统计
-  let countA=0, total=0;
-  for(let i=0;i<W*H;i++){
-    if(visited[i]) countA++;
-    if(state.labels[i]===regionId) total++;
-  }
-
-  // 7. 检查是否真的分成了两块
-  if(countA<50) return { ok:false, reason:'线没有切开区域，换个方向试试' };
-  if(total-countA<50) return { ok:false, reason:'线没有切开区域，换个方向试试' };
-
-  // 8. 有效切割！
-  const newId=state.nextRegionId++;
-  const backup = state.labels.slice();
-  for(let i=0;i<W*H;i++){
-    if(state.labels[i]===regionId && !visited[i]) state.labels[i]=newId;
-  }
-  return { ok:true, backup, newId, regionId };
-}
-
+// ---------- 撤销 ----------
 function undoCut(){
-  const last = state.cutHistory.pop();
+  const last=state.cutHistory.pop();
   if(!last) return;
-  state.labels = last.backup.slice();
-  state.nextRegionId--;
-  computeRegionMeta();
-  updateCutGrid();
+  // 移除新区域，恢复旧区域
+  state.regions = state.regions.filter(r=>!last.newRegions.find(nr=>nr.id===r.id));
+  state.regions.push(...last.oldRegions);
+  state.nextRegionId-=2;
   renderCut();
+  updateCutGrid();
 }
 
+// ---------- 进度 ----------
 function updateCutGrid(){
-  const nRegions = Object.keys(state.regionMeta).length;
-  const filled = nRegions - 1;
+  const nRegions=state.regions.length;
+  const filled=nRegions-1;
   const grid=$('#cut-grid');
   grid.innerHTML='';
   for(let i=0;i<MAX_REGIONS;i++){
@@ -433,125 +625,104 @@ function updateCutGrid(){
     c.className='cell'+(i<filled?' filled':'');
     grid.appendChild(c);
   }
-  $('#cut-remain-num').textContent = MAX_REGIONS - 1 - filled;
+  $('#cut-remain-num').textContent = MAX_REGIONS-1-filled;
   $('#cut-counter').textContent = `${filled} / ${MAX_REGIONS-1}`;
   $('#btn-to-layout').disabled = nRegions < 1;
 }
 
 // ============ STEP 4 排版 ============
-const layoutCanvas=$('#stage-layout');
-const lctx=layoutCanvas.getContext('2d');
-layoutCanvas.width=STAGE_W; layoutCanvas.height=STAGE_H;
+const layoutSvg = document.querySelector('#stage-layout');
 
 function renderLayout(){
-  lctx.clearRect(0,0,STAGE_W,STAGE_H);
-  lctx.fillStyle='#f0e6d6';
-  lctx.fillRect(0,0,STAGE_W,STAGE_H);
+  layoutSvg.innerHTML='';
 
-  const L=layout();
+  // 背景
+  const bg=document.createElementNS(SVG_NS,'rect');
+  bg.setAttribute('width','600'); bg.setAttribute('height','800');
+  bg.setAttribute('fill','#f0e6d6');
+  layoutSvg.appendChild(bg);
 
-  if(!state.hideBody){
-    lctx.fillStyle='rgba(26,26,26,.08)';
-    if(L.top){
-      const off=document.createElement('canvas');
-      off.width=STAGE_W; off.height=STAGE_H;
-      const og=off.getContext('2d');
-      const im=state.imgCache[state.top.id];
-      og.drawImage(im,L.top.x,L.top.y,L.top.w,L.top.h);
-      og.globalAlpha=.25;
-      lctx.drawImage(off,0,0);
+  state.regions.forEach(region=>{
+    const poly=document.createElementNS(SVG_NS,'polygon');
+    poly.setAttribute('points', region.points.map(p=>`${p.x},${p.y}`).join(' '));
+    poly.setAttribute('fill', state.hideBody ? 'rgba(0,0,0,0.03)' : 'rgba(26,26,26,.08)');
+    poly.setAttribute('stroke', 'rgba(26,26,26,.4)');
+    poly.setAttribute('stroke-width','1');
+
+    // 已放置的标签
+    const asg=state.regionAssigned[region.id];
+    if(asg){
+      const cx=region.points.reduce((s,p)=>s+p.x,0)/region.points.length;
+      const cy=region.points.reduce((s,p)=>s+p.y,0)/region.points.length;
+      const chars=asg.text.split('');
+      const fs=22;
+      if(asg.fmt==='v'){
+        const step=fs*1.1;
+        const startY=cy-step*(chars.length-1)/2;
+        chars.forEach((c,i)=>{
+          const t=document.createElementNS(SVG_NS,'text');
+          t.setAttribute('x',cx); t.setAttribute('y',startY+i*step);
+          t.setAttribute('text-anchor','middle');
+          t.setAttribute('dominant-baseline','middle');
+          t.setAttribute('fill',asg.color);
+          t.setAttribute('font-size',fs);
+          t.setAttribute('font-weight','900');
+          t.setAttribute('font-family','Impact, PingFang SC, Microsoft YaHei, sans-serif');
+          t.textContent=c;
+          layoutSvg.appendChild(t);
+        });
+      } else {
+        const step=fs*1.05;
+        const startX=cx-step*(chars.length-1)/2;
+        chars.forEach((c,i)=>{
+          const t=document.createElementNS(SVG_NS,'text');
+          t.setAttribute('x',startX+i*step); t.setAttribute('y',cy);
+          t.setAttribute('text-anchor','middle');
+          t.setAttribute('dominant-baseline','middle');
+          t.setAttribute('fill',asg.color);
+          t.setAttribute('font-size',fs);
+          t.setAttribute('font-weight','900');
+          t.setAttribute('font-family','Impact, PingFang SC, Microsoft YaHei, sans-serif');
+          t.textContent=c;
+          layoutSvg.appendChild(t);
+        });
+      }
     }
-    if(L.pants){
-      const off=document.createElement('canvas');
-      off.width=STAGE_W; off.height=STAGE_H;
-      const og=off.getContext('2d');
-      const im=state.imgCache[state.pants.id];
-      og.drawImage(im,L.pants.x,L.pants.y,L.pants.w,L.pants.h);
-      og.globalAlpha=.25;
-      lctx.drawImage(off,0,0);
-    }
-  }
-
-  const off=document.createElement('canvas');
-  off.width=STAGE_W; off.height=STAGE_H;
-  const og=off.getContext('2d');
-  og.strokeStyle='rgba(26,26,26,.4)';
-  og.lineWidth=1;
-  og.beginPath();
-  for(let y=0;y<STAGE_H;y++){
-    for(let x=0;x<STAGE_W;x++){
-      const id=state.labels[y*STAGE_W+x];
-      if(id<0) continue;
-      const r = x+1<STAGE_W ? state.labels[y*STAGE_W+x+1] : -99;
-      const d = y+1<STAGE_H ? state.labels[(y+1)*STAGE_W+x] : -99;
-      if(r!==id){ og.moveTo(x+1,y); og.lineTo(x+1,y+1); }
-      if(d!==id){ og.moveTo(x,y+1); og.lineTo(x+1,y+1); }
-    }
-  }
-  og.stroke();
-  lctx.drawImage(off,0,0);
-
-  const ids=Object.keys(state.regionMeta).map(Number).sort((a,b)=>a-b);
-  ids.forEach(id=>{
-    const asg=state.regionAssigned[id];
-    if(!asg) return;
-    const m=state.regionMeta[id];
-    drawRegionText(m.cx, m.cy, asg.text, asg.fmt, asg.color);
+    layoutSvg.appendChild(poly);
   });
 }
 
-function drawRegionText(cx, cy, text, fmt, color){
-  const chars = text.split('');
-  lctx.fillStyle = color;
-  lctx.textAlign='center'; lctx.textBaseline='middle';
-  const fs = 22;
-  lctx.font = `900 ${fs}px "Impact","PingFang SC","Microsoft YaHei",sans-serif`;
-
-  if(fmt==='v'){
-    const step = fs*1.1;
-    const startY = cy - step*(chars.length-1)/2;
-    chars.forEach((c,i)=> lctx.fillText(c, cx, startY+i*step));
-  } else if(fmt==='arc'){
-    const R = 120;
-    chars.forEach((c,i)=>{
-      const t = (i-(chars.length-1)/2) * 0.3;
-      const x = cx + Math.sin(t)*R;
-      const y = cy - Math.cos(t)*R + R*0.3;
-      lctx.save();
-      lctx.translate(x,y);
-      lctx.rotate(t);
-      lctx.fillText(c,0,0);
-      lctx.restore();
-    });
-  } else {
-    const step = fs*1.05;
-    const startX = cx - step*(chars.length-1)/2;
-    chars.forEach((c,i)=> lctx.fillText(c, startX+i*step, cy));
-  }
+// 排版屏点击
+function toLayoutSvgPoint(evt){
+  const pt=layoutSvg.createSVGPoint();
+  pt.x=evt.clientX; pt.y=evt.clientY;
+  const ctm=layoutSvg.getScreenCTM();
+  if(!ctm) return null;
+  return pt.matrixTransform(ctm.inverse());
 }
-
-layoutCanvas.addEventListener('pointerdown',(e)=>{
+layoutSvg.addEventListener('pointerdown', (e)=>{
   if(!$('#screen-layout').classList.contains('active')) return;
   if(!state.activeTag) return;
-  const rect=layoutCanvas.getBoundingClientRect();
-  const x=(e.clientX-rect.left)*(STAGE_W/rect.width);
-  const y=(e.clientY-rect.top)*(STAGE_H/rect.height);
-  const idx=Math.floor(y)*STAGE_W+Math.floor(x);
-  const id=state.labels[idx];
-  if(id===undefined||id<0) return;
-  state.regionAssigned[id] = {
-    text: state.activeTag.text,
-    fmt: state.activeTag.fmt || 'auto',
-    color: state.activeTag.color || '#1a1a1a',
-  };
-  state.activeTag.used = true;
-  state.activeTag = null;
-  renderLayoutTagLists();
-  renderLayout();
+  const pt=toLayoutSvgPoint(e);
+  if(!pt) return;
+  for(const r of state.regions){
+    if(pointInPoly({x:pt.x,y:pt.y}, r.points)){
+      state.regionAssigned[r.id]={
+        text: state.activeTag.text,
+        fmt: state.activeTag.fmt||'auto',
+        color: state.activeTag.color||'#1a1a1a',
+      };
+      state.activeTag.used=true;
+      state.activeTag=null;
+      renderLayoutTagLists();
+      renderLayout();
+      return;
+    }
+  }
 });
 
 function renderLayoutTagLists(){
-  const used = new Set(Object.values(state.regionAssigned).map(a=>a.text));
+  const used=new Set(Object.values(state.regionAssigned).map(a=>a.text));
   const box=$('#layout-tag-lists');
   box.innerHTML='';
   ['app','per','hob'].forEach(cat=>{
@@ -567,14 +738,14 @@ function renderLayoutTagLists(){
       el.onclick=()=>{
         document.querySelectorAll('.lt-tag').forEach(x=>x.classList.remove('active'));
         el.classList.add('active');
-        state.activeTag = p;
+        state.activeTag=p;
       };
       row.appendChild(el);
     });
     section.appendChild(row);
     box.appendChild(section);
   });
-  $('#layout-tag-count').textContent = `${used.size}/20`;
+  $('#layout-tag-count').textContent=`${used.size}/20`;
 }
 
 // ============ 屏切换 ============
@@ -612,28 +783,41 @@ $('#btn-to-layout').onclick=()=>{
 };
 $('#btn-undo-cut').onclick=undoCut;
 $('#btn-brush').onclick=()=>{
-  state.brushMode = !state.brushMode;
+  state.brushMode=!state.brushMode;
   $('#btn-brush').classList.toggle('active', state.brushMode);
   $('#btn-brush').lastChild.textContent = state.brushMode
     ? '✎ 画笔模式：开（点击拖动画线）'
     : '✎ 画笔模式：关（只点选区域）';
-  canvas.classList.toggle('brush-mode', state.brushMode);
+  renderCut();
 };
 $('#btn-random-20').onclick=randomPick20;
 $('#btn-clear-tags').onclick=()=>{ initPool(); renderTagPool(); };
 $('#btn-hide-body').onclick=()=>{
   state.hideBody=!state.hideBody;
-  $('#hide-body-state').textContent = state.hideBody?'已开启':'已关闭';
+  $('#hide-body-state').textContent=state.hideBody?'已开启':'已关闭';
   renderLayout();
 };
 $('#btn-export-layout').onclick=()=>{
-  const link=document.createElement('a');
-  link.download='label-atelier.png';
-  link.href=layoutCanvas.toDataURL('image/png');
-  link.click();
+  const serializer=new XMLSerializer();
+  const svgStr=serializer.serializeToString(layoutSvg);
+  const blob=new Blob([svgStr],{type:'image/svg+xml'});
+  const url=URL.createObjectURL(blob);
+  const im=new Image();
+  im.onload=()=>{
+    const c=document.createElement('canvas');
+    c.width=600; c.height=800;
+    const g=c.getContext('2d');
+    g.drawImage(im,0,0);
+    URL.revokeObjectURL(url);
+    const link=document.createElement('a');
+    link.download='label-atelier.png';
+    link.href=c.toDataURL('image/png');
+    link.click();
+  };
+  im.src=url;
 };
 
-// ============ Toast 提示 ============
+// ============ Toast ============
 let toastTimer=null;
 function showToast(msg){
   let el=document.getElementById('toast');
@@ -646,7 +830,7 @@ function showToast(msg){
   el.textContent=msg;
   el.style.opacity='1';
   clearTimeout(toastTimer);
-  toastTimer=setTimeout(()=>{ el.style.opacity='0'; }, 2000);
+  toastTimer=setTimeout(()=>{ el.style.opacity='0'; },2000);
 }
 
 // ============ 启动 ============

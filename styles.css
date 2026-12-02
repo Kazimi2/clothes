@@ -109,7 +109,7 @@ body{
     linear-gradient(90deg, rgba(26,26,26,.05) 1px, transparent 1px);
   background-size:30px 30px;
 }
-#stage,#stage-layout{max-width:100%;max-height:80vh;touch-action:none;display:block}
+#stage,#stage-layout{max-width:100%;max-height:80vh;touch-action:none;display:block;width:100%;height:auto}
 #stage.brush-mode{cursor:crosshair}
 .frame-label{position:absolute;font-size:10px;letter-spacing:3px;color:var(--ink);opacity:.6;font-family:var(--font-heavy)}
 .frame-label-tl{top:14px;left:18px}

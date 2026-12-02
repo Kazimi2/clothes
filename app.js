@@ -281,9 +281,10 @@ canvas.addEventListener('pointermove',(e)=>{
   state.currentPath.push(p);
   renderCut();
 });
-window.addEventListener('pointerup',()=>{
+canvas.addEventListener('pointerup',(e)=>{
   if(!state.drawing) return;
   state.drawing=false;
+  try{ canvas.releasePointerCapture(e.pointerId); }catch(_){}
   const ok = trySplit(state.selectedRegion, state.currentPath);
   state.currentPath=[];
   if(ok){
@@ -291,6 +292,11 @@ window.addEventListener('pointerup',()=>{
     computeRegionMeta();
     updateCutGrid();
   }
+  renderCut();
+});
+canvas.addEventListener('pointercancel',()=>{
+  state.drawing=false;
+  state.currentPath=[];
   renderCut();
 });
 

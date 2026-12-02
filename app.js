@@ -334,18 +334,40 @@ function trySplit(regionId, path){
   }
   if(hitCount < path.length*0.5) return { ok:false, reason:'线没有落在衣服上，重新画' };
 
-  // 2. 构建 barrier —— path 的膨胀（全画布，不限 region）
+  // 2. 构建 barrier —— path 的膨胀
   const barrier=new Uint8Array(W*H);
   for(const p of path){
     const x=Math.round(p.x), y=Math.round(p.y);
-    for(let dy=-3;dy<=3;dy++) for(let dx=-3;dx<=3;dx++){
+    for(let dy=-2;dy<=2;dy++) for(let dx=-2;dx<=2;dx++){
       const nx=x+dx, ny=y+dy;
-      if(nx>=0&&nx<W&&ny>=0&&ny<H) barrier[ny*W+nx]=1;
+      if(nx>=0&&nx<W&&ny>=0&&ny<H && state.labels[ny*W+nx]===regionId) barrier[ny*W+nx]=1;
     }
   }
 
-  // 3. flood fill 从 region 内任意一点出发
-  //    找一个 region 内、不在 barrier 上的点作为 seed
+  // 3. 自动延伸 barrier 两端到 region 边缘（关键修复！）
+  //    从 path 起点和终点出发，沿四个方向扫描，把 region 内的路径加入 barrier
+  function extendBarrier(px, py){
+    const sx=Math.round(px), sy=Math.round(py);
+    for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+      let x=sx, y=sy;
+      let steps=0;
+      while(x>=0&&x<W&&y>=0&&y<H && steps<200){
+        if(state.labels[y*W+x]===regionId){
+          barrier[y*W+x]=1;
+          // 加宽
+          for(let w=-1;w<=1;w++){
+            const wx=x+ (dy===0?w:0), wy=y+ (dx===0?w:0);
+            if(wx>=0&&wx<W&&wy>=0&&wy<H && state.labels[wy*W+wx]===regionId) barrier[wy*W+wx]=1;
+          }
+        } else break;
+        x+=dx; y+=dy; steps++;
+      }
+    }
+  }
+  extendBarrier(path[0].x, path[0].y);
+  extendBarrier(path[path.length-1].x, path[path.length-1].y);
+
+  // 4. flood fill 从 region 内任意一点出发
   let seedX=-1, seedY=-1;
   outer:
   for(let y=0;y<H;y++){
@@ -357,7 +379,7 @@ function trySplit(regionId, path){
   }
   if(seedX<0) return { ok:false, reason:'线覆盖了整个区域，无法切割' };
 
-  // 4. flood fill
+  // 5. flood fill
   const visited=new Uint8Array(W*H);
   const q=[[seedX,seedY]];
   visited[seedY*W+seedX]=1;
@@ -371,18 +393,18 @@ function trySplit(regionId, path){
     }
   }
 
-  // 5. 统计被访问到的像素数
+  // 6. 统计
   let countA=0, total=0;
   for(let i=0;i<W*H;i++){
     if(visited[i]) countA++;
     if(state.labels[i]===regionId) total++;
   }
 
-  // 6. 检查是否真的分成了两块
-  if(countA<100) return { ok:false, reason:'线没有到达边缘，请从一边画到另一边' };
-  if(total-countA<100) return { ok:false, reason:'线没有到达边缘，请从一边画到另一边' };
+  // 7. 检查是否真的分成了两块
+  if(countA<50) return { ok:false, reason:'线没有切开区域，换个方向试试' };
+  if(total-countA<50) return { ok:false, reason:'线没有切开区域，换个方向试试' };
 
-  // 7. 有效切割！
+  // 8. 有效切割！
   const newId=state.nextRegionId++;
   const backup = state.labels.slice();
   for(let i=0;i<W*H;i++){

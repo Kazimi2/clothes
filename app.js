@@ -294,8 +294,9 @@ function splitRegion(region, rawPath, childIdA, childIdB){
   const bx = { minX: Math.min(...polygon.map(p=>p.x)), maxX: Math.max(...polygon.map(p=>p.x)) };
   const by = { minY: Math.min(...polygon.map(p=>p.y)), maxY: Math.max(...polygon.map(p=>p.y)) };
   const diag = Math.hypot(bx.maxX-bx.minX, by.maxY-by.minY);
-  const snapTol = diag * 0.05;
-  if(start.distance > snapTol || end.distance > snapTol) throw new Error('切割必须从边缘开始并结束');
+  // 收紧吸附容差：端点必须真的在边缘上（2%），中间涂鸦不允许被吸附
+  const snapTol = diag * 0.02;
+  if(start.distance > snapTol || end.distance > snapTol) throw new Error('切割必须从衣服边缘画到另一边（在衣服中间画线不算）');
 
   const snapped = simplified.map(p=>({...p}));
   snapped[0] = {...start.point};
@@ -305,7 +306,9 @@ function splitRegion(region, rawPath, childIdA, childIdB){
 
   let pathLen=0;
   for(let i=0;i<path.length-1;i++) pathLen += dist(path[i], path[i+1]);
-  if(pathLen < diag*1e-4 || samePt(path[0], path[path.length-1])) throw new Error('切割路径过短或端点重合');
+  // 切割线长度必须跨过区域的一半，防止短涂鸦被吸附误切
+  if(pathLen < diag*0.5) throw new Error('切割线太短，请从衣服一边画到另一边');
+  if(samePt(path[0], path[path.length-1])) throw new Error('切割路径两端重合');
   if(start.edgeIndex === end.edgeIndex) throw new Error('切割线两端不能在同一条边上');
   if(hasSelfIntersection(path)) throw new Error('切割线不能自交');
 
@@ -339,7 +342,8 @@ function splitRegion(region, rawPath, childIdA, childIdB){
   const origArea = Math.abs(polyArea(polygon));
   const areaA = Math.abs(polyArea(ptsA));
   const areaB = Math.abs(polyArea(ptsB));
-  if(Math.min(areaA, areaB) < origArea*0.001) throw new Error('切割会产生过小碎片');
+  // 每块碎片至少要占原区域 5%，避免切出细长条小碎片
+  if(Math.min(areaA, areaB) < origArea*0.05) throw new Error('切出的碎片太小，请画一条更长的线');
 
   return {
     regions: [

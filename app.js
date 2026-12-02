@@ -1,23 +1,24 @@
 /* ============ 标签成衣 · LABEL ATELIER ============ */
 
 // ---------- 衣服模板 ----------
+// 注意：PNG 文件内容和文件名曾错位，下面的 img 路径已修正为指向内容正确的文件
 const TOPS = [
-  { id:'top_bomber',          name:'飞行夹克',   img:'assets/top_bomber.png' },
-  { id:'top_turtleneck',      name:'高领毛衣',   img:'assets/top_turtleneck.png' },
-  { id:'top_hoodie',          name:'连帽卫衣',   img:'assets/top_hoodie.png' },
-  { id:'top_cropped_jacket',  name:'短款夹克',   img:'assets/top_cropped_jacket.png' },
-  { id:'top_suit',            name:'西装大衣',   img:'assets/top_suit.png' },
-  { id:'top_puffer',          name:'长款羽绒服', img:'assets/top_puffer.png' },
-  { id:'top_coat_dress',      name:'收腰连衣裙', img:'assets/top_coat_dress.png' },
+  { id:'top_bomber',          name:'飞行夹克',   img:'assets/top_turtleneck.png' },
+  { id:'top_turtleneck',      name:'高领毛衣',   img:'assets/pants_shorts.png' },
+  { id:'top_hoodie',          name:'连帽卫衣',   img:'assets/top_skirt.png' },
+  { id:'top_cropped_jacket',  name:'短款夹克',   img:'assets/pants_flare.png' },
+  { id:'top_suit',            name:'西装大衣',   img:'assets/top_hoodie.png' },
+  { id:'top_puffer',          name:'长款羽绒服', img:'assets/pants_wide.png' },
+  { id:'top_coat_dress',      name:'收腰连衣裙', img:'assets/top_bomber.png' },
   { id:'top_longdress',       name:'长袖连衣裙', img:'assets/top_longdress.png' },
 ];
 const PANTS = [
   { id:'none',             name:'无',         img:null },
-  { id:'pants_shorts',     name:'短裤',       img:'assets/pants_shorts.png' },
-  { id:'pants_cropped',    name:'阔腿七分裤', img:'assets/pants_cropped.png' },
-  { id:'pants_wide',       name:'阔腿裤',     img:'assets/pants_wide.png' },
-  { id:'pants_flare',      name:'喇叭裤',     img:'assets/pants_flare.png' },
-  { id:'pants_skirt_short',name:'A字短裙',    img:'assets/top_skirt.png' },
+  { id:'pants_shorts',     name:'短裤',       img:'assets/top_coat_dress.png' },
+  { id:'pants_cropped',    name:'阔腿七分裤', img:'assets/top_suit.png' },
+  { id:'pants_wide',       name:'阔腿裤',     img:'assets/top_puffer.png' },
+  { id:'pants_flare',      name:'喇叭裤',     img:'assets/top_cropped_jacket.png' },
+  { id:'pants_skirt_short',name:'A字短裙',    img:'assets/pants_cropped.png' },
   { id:'pants_long_skirt', name:'长裙',       img:'assets/pants_long_skirt.png' },
 ];
 
@@ -297,33 +298,41 @@ function trySplit(regionId, path){
   if(path.length<3) return null;
   const W=STAGE_W, H=STAGE_H;
 
+  // 只要求 path 整体在 region 内（不要求每个采样点都精确在 region 像素上）
+  // 统计 path 中落在 region 内的比例
+  let hitCount=0;
   for(const p of path){
     const x=Math.round(p.x), y=Math.round(p.y);
-    if(x<0||x>=W||y<0||y>=H) return null;
-    if(state.labels[y*W+x] !== regionId) return null;
+    if(x>=0&&x<W&&y>=0&&y<H && state.labels[y*W+x] === regionId) hitCount++;
   }
+  if(hitCount < path.length*0.6) return null;  // 至少60%的点在region内
 
+  // 构建 barrier（path 的膨胀，3x3）
   const barrier=new Uint8Array(W*H);
   for(const p of path){
     const x=Math.round(p.x), y=Math.round(p.y);
-    for(let dy=-1;dy<=1;dy++) for(let dx=-1;dx<=1;dx++){
+    for(let dy=-2;dy<=2;dy++) for(let dx=-2;dx<=2;dx++){
       const nx=x+dx, ny=y+dy;
-      if(nx>=0&&nx<W&&ny>=0&&ny<H) barrier[ny*W+nx]=1;
+      if(nx>=0&&nx<W&&ny>=0&&ny<H && state.labels[ny*W+nx]===regionId) barrier[ny*W+nx]=1;
     }
   }
 
-  function seedAt(x,y){
-    for(let dy=-3;dy<=3;dy++) for(let dx=-3;dx<=3;dx++){
-      const nx=x+dx, ny=y+dy;
-      if(nx>=0&&nx<W&&ny>=0&&ny<H && state.labels[ny*W+nx]===regionId && !barrier[ny*W+nx]) return [nx,ny];
+  // 从 path 起点附近找 seed（往 region 内部方向偏移）
+  function seedNear(x,y){
+    for(let r=1;r<=8;r++){
+      for(let dy=-r;dy<=r;dy++) for(let dx=-r;dx<=r;dx++){
+        const nx=x+dx, ny=y+dy;
+        if(nx>=0&&nx<W&&ny>=0&&ny<H && state.labels[ny*W+nx]===regionId && !barrier[ny*W+nx]) return [nx,ny];
+      }
     }
     return null;
   }
   const s=path[0], e=path[path.length-1];
-  const seedA=seedAt(Math.round(s.x),Math.round(s.y));
-  const seedB=seedAt(Math.round(e.x),Math.round(e.y));
+  const seedA=seedNear(Math.round(s.x),Math.round(s.y));
+  const seedB=seedNear(Math.round(e.x),Math.round(e.y));
   if(!seedA||!seedB) return null;
 
+  // flood fill 从 seedA 出发
   const visited=new Uint8Array(W*H);
   const q=[seedA];
   visited[seedA[1]*W+seedA[0]]=1;
@@ -337,13 +346,14 @@ function trySplit(regionId, path){
     }
   }
 
+  // 如果 seedB 也被访问到了，说明 barrier 没切断（线太弯/没到边缘）
   if(visited[seedB[1]*W+seedB[0]]) return null;
 
   let countA=0;
   for(let i=0;i<W*H;i++) if(visited[i]) countA++;
   let total=0;
   for(let i=0;i<W*H;i++) if(state.labels[i]===regionId) total++;
-  if(countA<200 || total-countA<200) return null;
+  if(countA<100 || total-countA<100) return null;  // 降低阈值到100
 
   const newId=state.nextRegionId++;
   const backup = state.labels.slice();

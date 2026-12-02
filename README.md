@@ -13,17 +13,4 @@
 
 - 零依赖，原生 HTML / CSS / Canvas / JS
 - 响应式：桌面端 2 栏，移动端自动堆叠
-- 纯静态页面，直接部署到 GitHub Pages
-
-## 部署到 GitHub Pages
-
-```bash
-git init
-git add .
-git commit -m "init label atelier"
-git branch -M main
-git remote add origin https://github.com/<你的用户名>/clothes.git
-git push -u origin main
-```
-
-然后仓库 Settings → Pages → Source 选 `main` 分支根目录。
+- 纯静态页面，直接部署到 GitHub Page
